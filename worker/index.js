@@ -2,23 +2,12 @@ const origin = 'https://jackburridge.github.io';
 const host = 'https://layla.amazon.co.uk';
 let nextRing = 0;
 
-async function amazonSession(token) {
-  const response = await fetch('https://api.amazon.co.uk/ap/exchangetoken/cookies', {
-    method: 'POST', redirect: 'error',
-    body: new URLSearchParams({app_name:'Amazon Alexa', requested_token_type:'auth_cookies', domain:'www.amazon.co.uk', source_token_type:'refresh_token', source_token:token})
-  });
-  const data = await response.json();
-  const cookies = data.response.tokens.cookies['.amazon.co.uk'];
-  const jar = new Map(cookies.map(c => [c.Name, c.Value]));
-  const header = () => Array.from(jar, ([k,v]) => k+'='+v).join('; ');
-  const language = await fetch(host+'/api/language', {headers:{Cookie:header()}, redirect:'manual'});
-  for (const cookie of language.headers.getSetCookie()) {
-    const [pair] = cookie.split(';');
-    const pos = pair.indexOf('=');
-    jar.set(pair.slice(0,pos),pair.slice(pos+1));
-  }
-  if (!jar.get('csrf')) throw Error('Session unavailable');
-  return {Cookie:header(), csrf:jar.get('csrf'), Origin:host};
+async function amazonSession(cookieHeader) {
+  const language = await fetch(host+'/api/language', {headers:{Cookie:cookieHeader},redirect:'manual'});
+  const csrfCookie = language.headers.getSetCookie().map(c=>c.split(';',1)[0]).find(c=>c.startsWith('csrf='));
+  if (!csrfCookie) throw Error('Alexa session expired');
+  const csrf = csrfCookie.slice(5);
+  return {Cookie:cookieHeader+'; '+csrfCookie, csrf, Origin:host, Referer:host+'/spa/index.html'};
 }
 
 export default {async fetch(request, env) {
@@ -28,7 +17,7 @@ export default {async fetch(request, env) {
   if (request.headers.get('Origin') !== origin) return reply(403,'Open the recording page.');
   if (request.method === 'OPTIONS') return new Response(null,{status:204,headers});
   if (request.method !== 'POST') return reply(405,'Use POST.');
-  if (!env.ALEXA_REFRESH_TOKEN) return reply(503,'The owner still needs to connect Alexa.');
+  if (!env.ALEXA_COOKIE) return reply(503,'The owner still needs to connect Alexa.');
   if (Date.now() < nextRing) return reply(429,'Please wait 30 seconds.');
   const size = Number(request.headers.get('Content-Length'));
   if (!size || size > 180000) return reply(413,'Recording too large.');
@@ -37,7 +26,7 @@ export default {async fetch(request, env) {
     const bytes = Uint8Array.from(atob(audio), c=>c.charCodeAt(0));
     if (bytes.length > 96000 || bytes[0] !== 255 || (bytes[1]&224)!==224) return reply(400,'Record a short MP3.');
     nextRing = Date.now()+30000;
-    const session = await amazonSession(env.ALEXA_REFRESH_TOKEN);
+    const session = await amazonSession(env.ALEXA_COOKIE);
     const devices = await (await fetch(host+'/api/devices-v2/device?cached=false',{headers:session,redirect:'error'})).json();
     const target = devices.devices.find(d=>d.accountName==="jack's Echo Pop");
     if (!target) throw Error('Device unavailable');
