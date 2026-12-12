@@ -15,6 +15,7 @@ if (configuredEndpoint) {
 }
 if (!endpoint || storageEndpoint !== 'https://aisenseapi.com/services/v1/storage') message('Message delivery isn’t ready yet. You can still record and save a message.');
 let recorder, stream, blob, objectURL, timer, started, busy = false, cooldownUntil = 0;
+let iosCapture = null, mp3Prepared = false;
 
 function message(text, error = false) {
   status.textContent = text;
@@ -26,6 +27,7 @@ function releaseMicrophone() {
   clearInterval(timer);
 }
 function stopRecording() {
+  if (iosCapture) { stopIOSRecording(); return; }
   if (recorder && recorder.state === 'recording') recorder.stop();
 }
 function fileExtension(type) {
@@ -44,51 +46,134 @@ function preferredRecordingTypes() {
   return types.find(type => MediaRecorder.isTypeSupported(type));
 }
 
+function finishRecording(recordedBlob, alreadyMp3 = false) {
+  releaseMicrophone();
+  $('recording-box').classList.remove('is-recording');
+  record.classList.remove('is-stop');
+  $('record-label').textContent = 'RECORD AGAIN';
+  $('record-symbol').textContent = '●';
+  $('hint').textContent = 'MICROPHONE OFF';
+  $('channel-state').textContent = 'STANDBY';
+  if (!recordedBlob?.size) { message('No audio samples were recorded. Check microphone permission and try again.', true); return; }
+  blob = recordedBlob;
+  mp3Prepared = alreadyMp3;
+  if (objectURL) URL.revokeObjectURL(objectURL);
+  objectURL = URL.createObjectURL(blob);
+  $('audio').src = objectURL;
+  $('download').href = objectURL;
+  $('download').download = 'doorbell-message.' + fileExtension(blob.type);
+  $('preview').hidden = false;
+  send.disabled = !endpoint || storageEndpoint !== 'https://aisenseapi.com/services/v1/storage';
+  $('channel-state').textContent = 'READY';
+  message(endpoint && storageEndpoint === 'https://aisenseapi.com/services/v1/storage' ? 'Have a listen, then send when you’re ready.' : 'Message delivery isn’t ready yet. You can listen and save your recording.');
+}
+
+function encodePcmToMp3(chunks, sampleRate) {
+  const inputLength = chunks.reduce((total, chunk) => total + chunk.length, 0);
+  if (!inputLength || !window.lamejs) throw new Error('No microphone samples were captured. Check microphone permission and try again.');
+  const input = new Float32Array(inputLength);
+  let inputOffset = 0;
+  for (const chunk of chunks) { input.set(chunk, inputOffset); inputOffset += chunk.length; }
+  const outLength = Math.ceil(input.length * 24000 / sampleRate);
+  const pcm = new Int16Array(outLength);
+  for (let i = 0; i < outLength; i++) {
+    const position = i * sampleRate / 24000;
+    const left = Math.floor(position), fraction = position - left;
+    const a = input[Math.min(left, input.length - 1)];
+    const b = input[Math.min(left + 1, input.length - 1)];
+    pcm[i] = Math.max(-32768, Math.min(32767, Math.round((a + (b - a) * fraction) * 32767)));
+  }
+  const encoder = new lamejs.Mp3Encoder(1, 24000, 48);
+  const parts = [];
+  for (let offset = 0; offset < pcm.length; offset += 1152) {
+    const encoded = encoder.encodeBuffer(pcm.subarray(offset, Math.min(offset + 1152, pcm.length)));
+    if (encoded.length) parts.push(encoded);
+  }
+  const tail = encoder.flush();
+  if (tail.length) parts.push(tail);
+  return new Blob(parts, {type: 'audio/mpeg'});
+}
+
+async function stopIOSRecording() {
+  const capture = iosCapture;
+  iosCapture = null;
+  if (!capture) return;
+  record.disabled = true;
+  capture.processor.onaudioprocess = null;
+  try { capture.source.disconnect(); capture.processor.disconnect(); capture.silence.disconnect(); } catch (_) {}
+  releaseMicrophone();
+  $('recording-box').classList.remove('is-recording');
+  record.classList.remove('is-stop');
+  $('record-label').textContent = 'PREPARING AUDIO…';
+  $('record-symbol').textContent = '●';
+  $('hint').textContent = 'ENCODING MESSAGE';
+  $('channel-state').textContent = 'PREPARING';
+  message('Preparing your recording…');
+  try {
+    await capture.context.close();
+    finishRecording(encodePcmToMp3(capture.chunks, capture.sampleRate), true);
+  } catch (error) {
+    message(error.message || 'Could not prepare the recording. Please try again.', true);
+  } finally {
+    $('record-label').textContent = 'RECORD AGAIN';
+    $('hint').textContent = 'MICROPHONE OFF';
+    $('channel-state').textContent = 'STANDBY';
+    record.disabled = false;
+  }
+}
+
 record.addEventListener('click', async () => {
   if (busy) return;
-  if (recorder?.state === 'recording') { stopRecording(); return; }
-  if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+  if (recorder?.state === 'recording' || iosCapture) { stopRecording(); return; }
+  if (!navigator.mediaDevices?.getUserMedia || (!window.MediaRecorder && !isIOS)) {
     message('Recording needs a supported browser and HTTPS (or localhost).', true);
     return;
   }
   record.disabled = true;
+  let pendingIOSContext, pendingIOSResume;
   try {
     message('Allow microphone access to record your message.');
+    const IOSAudioContext = window.AudioContext || window.webkitAudioContext;
+    if (isIOS && IOSAudioContext?.prototype?.createScriptProcessor) {
+      pendingIOSContext = new IOSAudioContext();
+      pendingIOSResume = pendingIOSContext.resume();
+    }
     stream = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true}, video: false});
-    const mimeType = preferredRecordingTypes();
-    recorder = new MediaRecorder(stream, mimeType ? {mimeType} : {});
-    const chunks = [];
-    recorder.addEventListener('dataavailable', event => { if (event.data.size) chunks.push(event.data); });
-    recorder.addEventListener('error', () => {
-      releaseMicrophone();
-      $('recording-box').classList.remove('is-recording');
-      record.classList.remove('is-stop');
-      $('record-label').textContent = 'RECORD AGAIN';
-      $('record-symbol').textContent = '●';
-      $('hint').textContent = 'MICROPHONE OFF';
-      $('channel-state').textContent = 'STANDBY';
-      message('Recording failed. Please try again.', true);
-    });
-    recorder.addEventListener('stop', () => {
-      releaseMicrophone();
-      $('recording-box').classList.remove('is-recording');
-      record.classList.remove('is-stop');
-      $('record-label').textContent = 'RECORD AGAIN';
-      $('record-symbol').textContent = '●';
-      $('hint').textContent = 'MICROPHONE OFF';
-      $('channel-state').textContent = 'STANDBY';
-      if (!chunks.length) { message('No audio was recorded. Please try again.', true); return; }
-      blob = new Blob(chunks, {type: recorder.mimeType || chunks[0].type});
-      if (objectURL) URL.revokeObjectURL(objectURL);
-      objectURL = URL.createObjectURL(blob);
-      $('audio').src = objectURL;
-      $('download').href = objectURL;
-      $('download').download = 'doorbell-message.' + fileExtension(blob.type);
-      $('preview').hidden = false;
-      send.disabled = !endpoint || storageEndpoint !== 'https://aisenseapi.com/services/v1/storage';
-      $('channel-state').textContent = 'READY';
-      message(endpoint && storageEndpoint === 'https://aisenseapi.com/services/v1/storage' ? 'Have a listen, then send when you’re ready.' : 'Message delivery isn’t ready yet. You can listen and save your recording.');
-    }, {once: true});
+    if (isIOS && (window.AudioContext || window.webkitAudioContext)?.prototype?.createScriptProcessor) {
+      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+      const context = pendingIOSContext || new AudioContextClass();
+      if (pendingIOSResume) await pendingIOSResume;
+      if (context.state !== 'running') await context.resume();
+      pendingIOSContext = null;
+      const source = context.createMediaStreamSource(stream);
+      const processor = context.createScriptProcessor(4096, 1, 1);
+      const silence = context.createGain();
+      silence.gain.value = 0;
+      const chunks = [];
+      processor.onaudioprocess = event => chunks.push(new Float32Array(event.inputBuffer.getChannelData(0)));
+      source.connect(processor);
+      processor.connect(silence);
+      silence.connect(context.destination);
+      iosCapture = {context, source, processor, silence, chunks, sampleRate: context.sampleRate};
+      recorder = null;
+    } else {
+      if (!window.MediaRecorder) throw new Error('This iPhone browser cannot record audio. Open the page in Safari and allow microphone access.');
+      const mimeType = preferredRecordingTypes();
+      recorder = new MediaRecorder(stream, mimeType ? {mimeType} : {});
+      const chunks = [];
+      recorder.addEventListener('dataavailable', event => { if (event.data.size) chunks.push(event.data); });
+      recorder.addEventListener('error', () => {
+        releaseMicrophone();
+        $('recording-box').classList.remove('is-recording');
+        record.classList.remove('is-stop');
+        $('record-label').textContent = 'RECORD AGAIN';
+        $('record-symbol').textContent = '●';
+        $('hint').textContent = 'MICROPHONE OFF';
+        $('channel-state').textContent = 'STANDBY';
+        message('Recording failed. Please try again.', true);
+      });
+      recorder.addEventListener('stop', () => finishRecording(new Blob(chunks, {type: recorder.mimeType || chunks[0]?.type || 'audio/mp4'})), {once: true});
+    }
     $('audio').pause();
     $('preview').hidden = true;
     $('success').hidden = true;
@@ -108,14 +193,15 @@ record.addEventListener('click', async () => {
       if (performance.now() - started >= 15000) stopRecording();
     }, 100);
   } catch (error) {
+    if (pendingIOSContext) pendingIOSContext.close().catch(() => {});
     releaseMicrophone();
     const denied = error.name === 'NotAllowedError';
     message(denied ? 'Microphone access was blocked. Allow it in your browser’s site settings, then try again.' : 'Couldn’t start your microphone. Check it is connected and try again.', true);
   } finally { record.disabled = false; }
 });
 
-async function asMp3(recording) {
-  if (window.DOORBELL_CONFIG?.mp3) {
+async function asMp3(recording, alreadyMp3 = false) {
+  if (window.DOORBELL_CONFIG?.mp3 && !alreadyMp3) {
     const AudioContextClass = window.AudioContext || window.webkitAudioContext;
     const OfflineAudioContextClass = window.OfflineAudioContext || window.webkitOfflineAudioContext;
     if (!AudioContextClass || !OfflineAudioContextClass || !window.lamejs) {
@@ -158,7 +244,7 @@ send.addEventListener('click', async () => {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 90000);
   try {
-    const mp3 = await asMp3(blob);
+    const mp3 = await asMp3(blob, mp3Prepared);
     if (mp3.size > 96000) throw new Error('This recording is too large. Please record a shorter message.');
 
     message('Uploading your recording…');
@@ -207,7 +293,12 @@ send.addEventListener('click', async () => {
   }
 });
 window.addEventListener('pagehide', () => {
-  stopRecording();
+  if (iosCapture) {
+    const capture = iosCapture;
+    iosCapture = null;
+    capture.processor.onaudioprocess = null;
+    try { capture.source.disconnect(); capture.processor.disconnect(); capture.silence.disconnect(); capture.context.close(); } catch (_) {}
+  } else stopRecording();
   releaseMicrophone();
   if (objectURL) URL.revokeObjectURL(objectURL);
 });
