@@ -5,6 +5,8 @@ const record = $('record'), send = $('send'), status = $('status');
 const configuredEndpoint = window.DOORBELL_CONFIG?.endpoint?.trim() || '';
 const storageEndpoint = window.DOORBELL_CONFIG?.storageEndpoint?.trim() || '';
 let endpoint = '';
+const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+  (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 if (configuredEndpoint) {
   try {
     const url = new URL(configuredEndpoint, window.location.href);
@@ -28,8 +30,18 @@ function stopRecording() {
 }
 function fileExtension(type) {
   if (type.includes('mp4')) return 'm4a';
+  if (type.includes('mpeg')) return 'mp3';
   if (type.includes('ogg')) return 'ogg';
   return 'webm';
+}
+
+function preferredRecordingTypes() {
+  if (typeof MediaRecorder.isTypeSupported !== 'function') return undefined;
+  // iOS Safari's native recording and audio decoders are most reliable with MP4/AAC.
+  const types = isIOS
+    ? ['audio/mp4;codecs=mp4a.40.2', 'audio/mp4', 'audio/webm;codecs=opus', 'audio/ogg;codecs=opus']
+    : ['audio/webm;codecs=opus', 'audio/mp4', 'audio/ogg;codecs=opus'];
+  return types.find(type => MediaRecorder.isTypeSupported(type));
 }
 
 record.addEventListener('click', async () => {
@@ -43,7 +55,7 @@ record.addEventListener('click', async () => {
   try {
     message('Allow microphone access to record your message.');
     stream = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true}, video: false});
-    const mimeType = ['audio/webm;codecs=opus', 'audio/mp4', 'audio/ogg;codecs=opus'].find(type => MediaRecorder.isTypeSupported(type));
+    const mimeType = preferredRecordingTypes();
     recorder = new MediaRecorder(stream, mimeType ? {mimeType} : {});
     const chunks = [];
     recorder.addEventListener('dataavailable', event => { if (event.data.size) chunks.push(event.data); });
@@ -89,7 +101,7 @@ record.addEventListener('click', async () => {
     $('record-label').textContent = 'STOP RECORDING';
     $('hint').textContent = 'RECORDING YOUR MESSAGE';
     $('channel-state').textContent = 'REC ●';
-    message('Say hello! Tap Stop when you’re finished.');
+    message(isIOS ? 'Keep this page open and your screen awake. Tap Stop when you’re finished.' : 'Say hello! Tap Stop when you’re finished.');
     timer = setInterval(() => {
       const seconds = Math.min(15, Math.floor((performance.now() - started) / 1000));
       $('elapsed').textContent = '0:' + String(seconds).padStart(2, '0');
@@ -104,12 +116,20 @@ record.addEventListener('click', async () => {
 
 async function asMp3(recording) {
   if (window.DOORBELL_CONFIG?.mp3) {
-    const context = new AudioContext();
+    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    const OfflineAudioContextClass = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    if (!AudioContextClass || !OfflineAudioContextClass || !window.lamejs) {
+      throw new Error('This browser cannot prepare the audio. Please try Safari or Chrome updated to the latest version.');
+    }
+    const context = new AudioContextClass();
     let decoded;
     try { decoded = await context.decodeAudioData(await recording.arrayBuffer()); }
+    catch (_) { throw new Error('iPhone Safari could not read that recording. Please try recording again, then tap Send.'); }
     finally { await context.close(); }
     const frames = Math.max(1, Math.min(360000, Math.ceil(decoded.duration * 24000)));
-    const offline = new OfflineAudioContext(1, frames, 24000);
+    let offline;
+    try { offline = new OfflineAudioContextClass(1, frames, 24000); }
+    catch (_) { throw new Error('This browser could not convert the recording. Please update Safari and try again.'); }
     const source = offline.createBufferSource();
     source.buffer = decoded;
     source.connect(offline.destination);
