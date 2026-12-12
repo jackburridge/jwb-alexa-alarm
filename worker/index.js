@@ -24,7 +24,8 @@ export default {async fetch(request, env) {
   try {
     const {audio} = await request.json();
     const bytes = Uint8Array.from(atob(audio), c=>c.charCodeAt(0));
-    if (bytes.length > 96000 || bytes[0] !== 255 || (bytes[1]&224)!==224) return reply(400,'Record a short MP3.');
+    const frameOffset = bytes[0]===73 && bytes[1]===68 && bytes[2]===51 ? 10+((bytes[6]&127)<<21)+((bytes[7]&127)<<14)+((bytes[8]&127)<<7)+(bytes[9]&127) : 0;
+    if (bytes.length > 96000 || frameOffset+1>=bytes.length || bytes[frameOffset]!==255 || (bytes[frameOffset+1]&224)!==224) return reply(400,'Record a short MP3.');
     nextRing = Date.now()+30000;
     const session = await amazonSession(env.ALEXA_COOKIE);
     const devices = await (await fetch(host+'/api/devices-v2/device?cached=false',{headers:session,redirect:'error'})).json();
