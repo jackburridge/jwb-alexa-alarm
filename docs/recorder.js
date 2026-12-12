@@ -3,6 +3,7 @@
 const $ = id => document.getElementById(id);
 const record = $('record'), send = $('send'), status = $('status');
 const configuredEndpoint = window.DOORBELL_CONFIG?.endpoint?.trim() || '';
+const storageEndpoint = window.DOORBELL_CONFIG?.storageEndpoint?.trim() || '';
 let endpoint = '';
 if (configuredEndpoint) {
   try {
@@ -10,7 +11,7 @@ if (configuredEndpoint) {
     if (url.protocol === 'https:' || (url.origin === window.location.origin && ['localhost', '127.0.0.1'].includes(url.hostname))) endpoint = url.href;
   } catch (_) { /* Leave delivery disabled for an invalid configuration. */ }
 }
-if (!endpoint) message('Message delivery isn’t ready yet. You can still record and save a message.');
+if (!endpoint || storageEndpoint !== 'https://aisenseapi.com/services/v1/storage') message('Message delivery isn’t ready yet. You can still record and save a message.');
 let recorder, stream, blob, objectURL, timer, started, busy = false, cooldownUntil = 0;
 
 function message(text, error = false) {
@@ -72,9 +73,9 @@ record.addEventListener('click', async () => {
       $('download').href = objectURL;
       $('download').download = 'doorbell-message.' + fileExtension(blob.type);
       $('preview').hidden = false;
-      send.disabled = !endpoint;
+      send.disabled = !endpoint || storageEndpoint !== 'https://aisenseapi.com/services/v1/storage';
       $('channel-state').textContent = 'READY';
-      message(endpoint ? 'Have a listen, then send when you’re ready.' : 'Message delivery isn’t ready yet. You can listen and save your recording.');
+      message(endpoint && storageEndpoint === 'https://aisenseapi.com/services/v1/storage' ? 'Have a listen, then send when you’re ready.' : 'Message delivery isn’t ready yet. You can listen and save your recording.');
     }, {once: true});
     $('audio').pause();
     $('preview').hidden = true;
@@ -101,7 +102,7 @@ record.addEventListener('click', async () => {
   } finally { record.disabled = false; }
 });
 
-async function asBase64(recording) {
+async function asMp3(recording) {
   if (window.DOORBELL_CONFIG?.mp3) {
     const context = new AudioContext();
     let decoded;
@@ -118,16 +119,11 @@ async function asBase64(recording) {
     const encoder = new lamejs.Mp3Encoder(1, 24000, 48);
     recording = new Blob([encoder.encodeBuffer(pcm), encoder.flush()], {type:'audio/mpeg'});
   }
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result.split(',')[1]);
-    reader.onerror = () => reject(new Error('Could not read recording.'));
-    reader.readAsDataURL(recording);
-  });
+  return recording;
 }
 
 send.addEventListener('click', async () => {
-  if (!blob || busy || !endpoint) return;
+  if (!blob || busy || !endpoint || storageEndpoint !== 'https://aisenseapi.com/services/v1/storage') return;
   if (Date.now() < cooldownUntil) {
     message(`Please wait ${Math.ceil((cooldownUntil - Date.now()) / 1000)} seconds before sending another message.`, true);
     return;
@@ -138,13 +134,35 @@ send.addEventListener('click', async () => {
   $('audio').pause();
   send.textContent = 'SENDING…';
   $('channel-state').textContent = 'SENDING';
-  message('Uploading your recording and contacting the speaker…');
+  message('Preparing your recording…');
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 90000);
   try {
+    const mp3 = await asMp3(blob);
+    if (mp3.size > 96000) throw new Error('This recording is too large. Please record a shorter message.');
+
+    message('Uploading your recording…');
+    const uploadForm = new FormData();
+    uploadForm.append('file', mp3, 'doorbell.mp3');
+    const storageResponse = await fetch(storageEndpoint, {
+      method: 'POST', body: uploadForm, signal: controller.signal
+    });
+    const stored = await storageResponse.json();
+    if (!storageResponse.ok || !stored.storage_url) {
+      throw new Error(stored.error || stored.message || 'Temporary audio upload failed. Please try again.');
+    }
+
+    let storedUrl;
+    try { storedUrl = new URL(stored.storage_url); }
+    catch (_) { throw new Error('Temporary audio service returned an invalid link.'); }
+    if (storedUrl.protocol !== 'https:' || storedUrl.hostname !== 'aisenseapi.com' || storedUrl.port || storedUrl.username || storedUrl.password || !/^\/services\/v1\/storage\/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(storedUrl.pathname) || storedUrl.search || storedUrl.hash) {
+      throw new Error('Temporary audio service returned an invalid link.');
+    }
+
+    message('Contacting the speaker…');
     const response = await fetch(endpoint, {
       method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({audio: await asBase64(blob)}), signal: controller.signal
+      body: JSON.stringify({audioUrl: storedUrl.href}), signal: controller.signal
     });
     const result = await response.json();
     if (!response.ok) {
@@ -164,7 +182,7 @@ send.addEventListener('click', async () => {
     clearTimeout(timeout);
     busy = false;
     record.disabled = false;
-    send.disabled = !endpoint;
+    send.disabled = !endpoint || storageEndpoint !== 'https://aisenseapi.com/services/v1/storage';
     send.replaceChildren(document.createTextNode('SEND TO THE SPEAKER →'));
   }
 });
