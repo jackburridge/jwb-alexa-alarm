@@ -1,0 +1,175 @@
+/* All Amazon credentials stay on the server. */
+'use strict';
+const $ = id => document.getElementById(id);
+const record = $('record'), send = $('send'), status = $('status');
+const configuredEndpoint = window.DOORBELL_CONFIG?.endpoint?.trim() || '';
+let endpoint = '';
+if (configuredEndpoint) {
+  try {
+    const url = new URL(configuredEndpoint, window.location.href);
+    if (url.protocol === 'https:' || (url.origin === window.location.origin && ['localhost', '127.0.0.1'].includes(url.hostname))) endpoint = url.href;
+  } catch (_) { /* Leave delivery disabled for an invalid configuration. */ }
+}
+if (!endpoint) message('Message delivery isn’t ready yet. You can still record and save a message.');
+let recorder, stream, blob, objectURL, timer, started, busy = false, cooldownUntil = 0;
+
+function message(text, error = false) {
+  status.textContent = text;
+  status.classList.toggle('error', error);
+}
+function releaseMicrophone() {
+  if (stream) stream.getTracks().forEach(track => track.stop());
+  stream = null;
+  clearInterval(timer);
+}
+function stopRecording() {
+  if (recorder && recorder.state === 'recording') recorder.stop();
+}
+function fileExtension(type) {
+  if (type.includes('mp4')) return 'm4a';
+  if (type.includes('ogg')) return 'ogg';
+  return 'webm';
+}
+
+record.addEventListener('click', async () => {
+  if (busy) return;
+  if (recorder?.state === 'recording') { stopRecording(); return; }
+  if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+    message('Recording needs a supported browser and HTTPS (or localhost).', true);
+    return;
+  }
+  record.disabled = true;
+  try {
+    message('Allow microphone access to record your message.');
+    stream = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true}, video: false});
+    const mimeType = ['audio/webm;codecs=opus', 'audio/mp4', 'audio/ogg;codecs=opus'].find(type => MediaRecorder.isTypeSupported(type));
+    recorder = new MediaRecorder(stream, mimeType ? {mimeType} : {});
+    const chunks = [];
+    recorder.addEventListener('dataavailable', event => { if (event.data.size) chunks.push(event.data); });
+    recorder.addEventListener('error', () => {
+      releaseMicrophone();
+      $('recording-box').classList.remove('is-recording');
+      record.classList.remove('is-stop');
+      $('record-label').textContent = 'RECORD AGAIN';
+      $('record-symbol').textContent = '●';
+      $('hint').textContent = 'MICROPHONE OFF';
+      $('channel-state').textContent = 'STANDBY';
+      message('Recording failed. Please try again.', true);
+    });
+    recorder.addEventListener('stop', () => {
+      releaseMicrophone();
+      $('recording-box').classList.remove('is-recording');
+      record.classList.remove('is-stop');
+      $('record-label').textContent = 'RECORD AGAIN';
+      $('record-symbol').textContent = '●';
+      $('hint').textContent = 'MICROPHONE OFF';
+      $('channel-state').textContent = 'STANDBY';
+      if (!chunks.length) { message('No audio was recorded. Please try again.', true); return; }
+      blob = new Blob(chunks, {type: recorder.mimeType || chunks[0].type});
+      if (objectURL) URL.revokeObjectURL(objectURL);
+      objectURL = URL.createObjectURL(blob);
+      $('audio').src = objectURL;
+      $('download').href = objectURL;
+      $('download').download = 'doorbell-message.' + fileExtension(blob.type);
+      $('preview').hidden = false;
+      send.disabled = !endpoint;
+      $('channel-state').textContent = 'READY';
+      message(endpoint ? 'Have a listen, then send when you’re ready.' : 'Message delivery isn’t ready yet. You can listen and save your recording.');
+    }, {once: true});
+    $('audio').pause();
+    $('preview').hidden = true;
+    $('success').hidden = true;
+    recorder.start();
+    started = performance.now();
+    $('elapsed').textContent = '0:00';
+    $('recording-box').classList.add('is-recording');
+    record.classList.add('is-stop');
+    $('record-symbol').textContent = '■';
+    $('record-label').textContent = 'STOP RECORDING';
+    $('hint').textContent = 'RECORDING YOUR MESSAGE';
+    $('channel-state').textContent = 'REC ●';
+    message('Say hello! Tap Stop when you’re finished.');
+    timer = setInterval(() => {
+      const seconds = Math.min(15, Math.floor((performance.now() - started) / 1000));
+      $('elapsed').textContent = '0:' + String(seconds).padStart(2, '0');
+      if (performance.now() - started >= 15000) stopRecording();
+    }, 100);
+  } catch (error) {
+    releaseMicrophone();
+    const denied = error.name === 'NotAllowedError';
+    message(denied ? 'Microphone access was blocked. Allow it in your browser’s site settings, then try again.' : 'Couldn’t start your microphone. Check it is connected and try again.', true);
+  } finally { record.disabled = false; }
+});
+
+async function asBase64(recording) {
+  if (window.DOORBELL_CONFIG?.mp3) {
+    const context = new AudioContext();
+    let decoded;
+    try { decoded = await context.decodeAudioData(await recording.arrayBuffer()); }
+    finally { await context.close(); }
+    const frames = Math.max(1, Math.min(360000, Math.ceil(decoded.duration * 24000)));
+    const offline = new OfflineAudioContext(1, frames, 24000);
+    const source = offline.createBufferSource();
+    source.buffer = decoded;
+    source.connect(offline.destination);
+    source.start();
+    const mono = (await offline.startRendering()).getChannelData(0);
+    const pcm = Int16Array.from(mono, value => Math.max(-1, Math.min(1, value)) * 32767);
+    const encoder = new lamejs.Mp3Encoder(1, 24000, 48);
+    recording = new Blob([encoder.encodeBuffer(pcm), encoder.flush()], {type:'audio/mpeg'});
+  }
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result.split(',')[1]);
+    reader.onerror = () => reject(new Error('Could not read recording.'));
+    reader.readAsDataURL(recording);
+  });
+}
+
+send.addEventListener('click', async () => {
+  if (!blob || busy || !endpoint) return;
+  if (Date.now() < cooldownUntil) {
+    message(`Please wait ${Math.ceil((cooldownUntil - Date.now()) / 1000)} seconds before sending another message.`, true);
+    return;
+  }
+  if (blob.size > 2_200_000) { message('This recording is too large. Please record a shorter message.', true); return; }
+  busy = true;
+  record.disabled = send.disabled = true;
+  $('audio').pause();
+  send.textContent = 'SENDING…';
+  $('channel-state').textContent = 'SENDING';
+  message('Uploading your recording and contacting the speaker…');
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 90000);
+  try {
+    const response = await fetch(endpoint, {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({audio: await asBase64(blob)}), signal: controller.signal
+    });
+    const result = await response.json();
+    if (!response.ok) {
+      if (response.status === 429) cooldownUntil = Date.now() + 30000;
+      throw new Error(result.message || 'Could not send your message.');
+    }
+    cooldownUntil = Date.now() + 30000;
+    $('preview').hidden = true;
+    $('success').hidden = false;
+    $('channel-state').textContent = 'SENT';
+    message('You can record again if you need to.');
+    blob = null;
+  } catch (error) {
+    $('channel-state').textContent = 'RETRY';
+    message(error.name === 'AbortError' ? 'Delivery timed out. It may still play; please wait before trying again.' : error instanceof SyntaxError ? 'The recording service is unavailable. Please try again later.' : error.message || 'Could not connect. Please check your connection.', true);
+  } finally {
+    clearTimeout(timeout);
+    busy = false;
+    record.disabled = false;
+    send.disabled = !endpoint;
+    send.replaceChildren(document.createTextNode('SEND TO THE SPEAKER →'));
+  }
+});
+window.addEventListener('pagehide', () => {
+  stopRecording();
+  releaseMicrophone();
+  if (objectURL) URL.revokeObjectURL(objectURL);
+});

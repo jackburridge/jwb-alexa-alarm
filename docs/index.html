@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#101113">
+  <title>Jack’s doorbell · Press to say hello</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23101113'/%3E%3Cpath d='M4 9l7 5 5-7 5 7 7-5-4 16H8z' fill='%23ffc51c'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./style.css">
+  <script src="./config.js" defer></script>
+  <script src="./vendor/lame.min.js" defer></script>
+  <script src="./recorder.js" defer></script>
+</head>
+<body>
+  <div class="yellow-band" aria-hidden="true"></div>
+  <main>
+    <header class="scoreboard"><span>1UP <b>JACK</b></span><span>HIGH SCORE <b>121226</b></span></header>
+    <section class="doorbell" aria-labelledby="title">
+      <div class="heading-row"><p class="eyebrow">JACK’S DOORBELL</p><svg class="bat" aria-hidden="true" viewBox="0 0 100 48"><path d="M0 5 20 17 32 14 38 0 43 13 50 10 57 13 62 0 68 14 80 17 100 5 91 29 74 27 63 35 50 48 37 35 26 27 9 29Z" fill="currentColor"/></svg></div>
+      <h1 id="title">PRESS TO<br>SAY HELLO<span class="cursor" aria-hidden="true">_</span></h1>
+      <p class="intro">AT THE DOOR? LEAVE A VOICE MESSAGE.<br>WE’LL PLAY IT ON THE SPEAKER INSIDE.</p>
+      <div class="console">
+        <div class="console-top"><span>VOICE CHANNEL / 01</span><span id="channel-state">STANDBY</span></div>
+        <div class="recording-box" id="recording-box">
+          <div class="waveform" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+          <p class="timer"><span id="elapsed">0:00</span><span class="timer-limit"> / 0:15</span></p>
+          <p class="recording-hint" id="hint">MICROPHONE OFF</p>
+        </div>
+        <button class="record-button" id="record" type="button"><span id="record-symbol" aria-hidden="true">●</span><span id="record-label">START RECORDING</span><span class="button-arrow" aria-hidden="true">↗</span></button>
+        <div id="preview" hidden>
+          <div class="preview-heading"><span>YOUR MESSAGE</span><span>READY TO PLAY</span></div>
+          <audio id="audio" controls preload="metadata" aria-label="Preview your recording"></audio>
+          <button class="send-button" id="send" type="button">SEND TO THE SPEAKER <span aria-hidden="true">→</span></button>
+          <a id="download" class="download" download="doorbell-message.webm">SAVE YOUR RECORDING ↓</a>
+        </div>
+        <p id="status" class="status" role="status" aria-live="polite">15 SECONDS. NO APP. JUST YOU.</p>
+        <div class="success" id="success" hidden><span aria-hidden="true">✓</span><h2>MESSAGE SENT!</h2><p>THE SPEAKER HAS BEEN ASKED TO PLAY YOUR MESSAGE.</p></div>
+      </div>
+      <div class="instructions"><p><span>01</span> RECORD YOUR MESSAGE</p><p><span>02</span> LISTEN. HAPPY? HIT SEND.</p><p><span>03</span> HANG TIGHT. WE’LL BE RIGHT THERE.</p></div>
+      <p class="privacy">NOTHING IS UPLOADED UNTIL YOU HIT SEND. YOUR RECORDING WILL BE UPLOADED TO PUBLIC AUDIO STORAGE AND PLAYED INSIDE. ANYONE WITH ITS AUDIO LINK CAN LISTEN.</p>
+    </section>
+    <footer><span>NO PRESSURE — JUST SAY HELLO!</span><span class="pixel-cross" aria-hidden="true">✚</span></footer>
+  </main>
+  <div class="yellow-band bottom" aria-hidden="true"></div>
+</body>
+</html>
